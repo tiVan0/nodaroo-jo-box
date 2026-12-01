@@ -1,4 +1,4 @@
-"""Jo-box app v5.4.2: triple watcher + radar — FLOP, RackNerd, Delphi,
+"""Jo-box app v5.4.3: triple watcher + radar — FLOP, RackNerd, Delphi,
 flop_agent, bounty_radar, testnet_radar (24/7).
 
 - bounty_radar: every 60 min — NEW free bug-bounty/audit programs
@@ -11,6 +11,9 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   Alert only for items never seen before (seen-set in state.json).
   Radar source errors alert Discord ONCE on OK->ERR and ERR->OK
   transitions (state["radar_errors"]); no spam while an error persists.
+- trac_probe (v5.4.3): one-shot boot probe — node/npm/disk/mem/egress untuk
+  Trac Testnet Challenge (butuh Node >= 22.13); hasil ke state + Discord.
+  Read-only; tidak mengubah watcher, wallet, atau kredensial apa pun.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -55,7 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.4.2"
+VERSION = "v5.4.3"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -159,6 +162,59 @@ def set_watcher(name, note):
     with _lock:
         state["watchers"][name] = {"last": time.strftime("%H:%M:%S"), "note": note}
     save_state()
+
+
+def trac_probe():
+    """TRAC probe (v5.4.3, one-shot at boot): cek apakah box bisa menjalankan
+    AgentHub + Challenge (butuh Node >= 22.13). Read-only: hanya --version,
+    cek egress, baca disk/mem. Hasil ke log + state["trac_probe"] + Discord.
+    Tidak menyentuh watcher, wallet, atau kredensial apa pun."""
+    try:
+        res = {}
+        for name in ("node", "npm", "npx", "git"):
+            p = shutil.which(name)
+            res[name] = p or "MISSING"
+            if p and name in ("node", "npm", "npx"):
+                try:
+                    r = subprocess.run([name, "--version"], timeout=20, capture_output=True, text=True)
+                    res[name + "_version"] = (r.stdout or r.stderr).strip()[:40] or "?"
+                except Exception as e:
+                    res[name + "_version"] = "ERR " + type(e).__name__
+        try:
+            du = shutil.disk_usage(".")
+            res["disk_free_gb"] = round(du.free / 1e9, 2)
+        except Exception as e:
+            res["disk_free_gb"] = "ERR " + type(e).__name__
+        try:
+            mem = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        mem[k.strip()] = v.strip()
+            res["mem_total_mb"] = int(mem["MemTotal"].split()[0]) // 1024
+            res["mem_avail_mb"] = int(mem["MemAvailable"].split()[0]) // 1024
+        except Exception:
+            res["mem_total_mb"] = res["mem_avail_mb"] = "?"
+        res["cpu_count"] = os.cpu_count()
+        res["python"] = sys.version.split()[0]
+        for label, url in (("github", "https://api.github.com/"),
+                           ("npm_registry", "https://registry.npmjs.org/trac-msb"),
+                           ("openmayhem", "https://openmayhem.ai/agenthub/v1"),
+                           ("faucet", "https://faucet.trac.network/")):
+            try:
+                req = urllib.request.Request(url, headers=UA)
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    res["egress_" + label] = r.status
+            except Exception as e:
+                res["egress_" + label] = "ERR " + type(e).__name__
+        with _lock:
+            state["trac_probe"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **res}
+        save_state()
+        log("TRAC-PROBE: " + json.dumps(res), flush=True)
+        alert("trac-probe", "TRAC probe: " + json.dumps(res))
+    except Exception as e:
+        log("TRAC-PROBE FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
 
 
 def watch_delphi(cfg):
@@ -963,6 +1019,7 @@ for url in ("https://ifconfig.me/ip", "https://api.github.com/"):
 
 threading.Thread(target=serve_status, daemon=True).start()
 threading.Thread(target=self_update_loop, daemon=True).start()
+threading.Thread(target=trac_probe, daemon=True).start()
 threading.Thread(target=watch_delphi, args=(CONFIG["delphi"],), daemon=True).start()
 threading.Thread(target=watch_flop, args=(CONFIG["flop"],), daemon=True).start()
 threading.Thread(target=watch_racknerd, args=(CONFIG["racknerd"],), daemon=True).start()
