@@ -1,4 +1,4 @@
-"""Jo-box app v5.4.3: triple watcher + radar — FLOP, RackNerd, Delphi,
+"""Jo-box app v5.4.4: triple watcher + radar — FLOP, RackNerd, Delphi,
 flop_agent, bounty_radar, testnet_radar (24/7).
 
 - bounty_radar: every 60 min — NEW free bug-bounty/audit programs
@@ -13,6 +13,10 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   transitions (state["radar_errors"]); no spam while an error persists.
 - trac_probe (v5.4.3): one-shot boot probe — node/npm/disk/mem/egress untuk
   Trac Testnet Challenge (butuh Node >= 22.13); hasil ke state + Discord.
+  Read-only; tidak mengubah watcher, wallet, atau kredensial apa pun.
+- trac_udp_probe (v5.4.4): one-shot boot probe — cek UDP keluar (DNS ke
+  8.8.8.8:53 sebagai kontrol + DHT ping ke 3 bootstrap node HyperDHT);
+  penentu apakah node Trac bisa sync dari box ini. Hasil ke state + Discord.
   Read-only; tidak mengubah watcher, wallet, atau kredensial apa pun.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
@@ -48,6 +52,7 @@ import platform
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -58,7 +63,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.4.3"
+VERSION = "v5.4.4"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -215,6 +220,86 @@ def trac_probe():
         alert("trac-probe", "TRAC probe: " + json.dumps(res))
     except Exception as e:
         log("TRAC-PROBE FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
+
+
+def _udp_bencode(x):
+    if isinstance(x, int):
+        return b"i%de" % x
+    if isinstance(x, bytes):
+        return str(len(x)).encode() + b":" + x
+    if isinstance(x, str):
+        return _udp_bencode(x.encode())
+    if isinstance(x, dict):
+        out = b"d"
+        for k in sorted(x.keys()):
+            out += _udp_bencode(k) + _udp_bencode(x[k])
+        return out + b"e"
+    raise ValueError(x)
+
+
+def _udp_dht_ping(host, port, timeout=5.0):
+    """Kirim Kademlia 'ping' bencode ke bootstrap node HyperDHT, tunggu balasan."""
+    msg = _udp_bencode(
+        {
+            b"t": os.urandom(2),
+            b"y": b"q",
+            b"q": b"ping",
+            b"a": {b"id": os.urandom(20)},
+        }
+    )
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    t0 = time.time()
+    try:
+        s.sendto(msg, (host, port))
+        data, addr = s.recvfrom(2048)
+        return "REPLY %.2fs from %s (%d bytes)" % (time.time() - t0, addr, len(data))
+    except socket.timeout:
+        return "TIMEOUT (no reply in %.0fs)" % timeout
+    except OSError as e:
+        return "OSError: %s" % e
+    finally:
+        s.close()
+
+
+def _udp_dns_query(host, timeout=5.0):
+    """Kontrol: query DNS A minimal untuk example.com ke host:53 via UDP."""
+    tid = os.urandom(2)
+    qname = b"\x07example\x03com\x00"
+    pkt = tid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + struct.pack(">HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    t0 = time.time()
+    try:
+        s.sendto(pkt, (host, 53))
+        data, addr = s.recvfrom(2048)
+        return "REPLY %.2fs from %s (%d bytes)" % (time.time() - t0, addr, len(data))
+    except socket.timeout:
+        return "TIMEOUT (no reply in %.0fs)" % timeout
+    except OSError as e:
+        return "OSError: %s" % e
+    finally:
+        s.close()
+
+
+def trac_udp_probe():
+    """TRAC UDP probe (v5.4.4, one-shot at boot): cek apakah UDP keluar
+    terbuka di box ini — penentu apakah node Trac/HyperDHT bisa sync.
+    DNS ke 8.8.8.8:53 = kontrol; DHT ping ke 3 bootstrap node HyperDHT.
+    Read-only; hasil ke log + state["trac_udp_probe"] + Discord.
+    Tidak menyentuh watcher, wallet, atau kredensial apa pun."""
+    try:
+        res = {}
+        for host in ("node1.hyperdht.org", "node2.hyperdht.org", "node3.hyperdht.org"):
+            res["dht_" + host] = _udp_dht_ping(host, 49737)
+        res["dns_8.8.8.8"] = _udp_dns_query("8.8.8.8")
+        with _lock:
+            state["trac_udp_probe"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **res}
+        save_state()
+        log("TRAC-UDP-PROBE: " + json.dumps(res), flush=True)
+        alert("trac-udp-probe", "TRAC UDP probe: " + json.dumps(res))
+    except Exception as e:
+        log("TRAC-UDP-PROBE FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
 
 
 def watch_delphi(cfg):
@@ -1020,6 +1105,7 @@ for url in ("https://ifconfig.me/ip", "https://api.github.com/"):
 threading.Thread(target=serve_status, daemon=True).start()
 threading.Thread(target=self_update_loop, daemon=True).start()
 threading.Thread(target=trac_probe, daemon=True).start()
+threading.Thread(target=trac_udp_probe, daemon=True).start()
 threading.Thread(target=watch_delphi, args=(CONFIG["delphi"],), daemon=True).start()
 threading.Thread(target=watch_flop, args=(CONFIG["flop"],), daemon=True).start()
 threading.Thread(target=watch_racknerd, args=(CONFIG["racknerd"],), daemon=True).start()
