@@ -48,6 +48,15 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   (2) trial menandai TRAC_DEPS_READY begitu npm ci sukses (atau langsung
   bila dilewati karena sudah sync); (3) validator3 menunggu event itu
   sebelum wallet create.
+- v5.6.2 (perbaikan start gagal 4 Des 20:02 WIB): wallet ketiga BERHASIL
+  dibuat (testtrac17fldcs3t0e6fnr8eccavmnh9k64gl2nuermudgz39prz6rgg68us7zxjz2)
+  tapi start wallet-backed mati dalam 2 detik ("The Challenge did not
+  start"). Dugaan: lock basi dari reader boot sebelumnya yang dibunuh
+  restart container — claim() CLI menolak bila pid pemilik lock masih
+  hidup (pid bisa terpakai ulang). Perbaikan: sebelum start, bersihkan
+  control.lock/info/token HANYA bila pid pemiliknya mati (meniru claim());
+  bila start tetap gagal, cetak ekor lab.log + msb.log ke console supaya
+  penyebab aslinya kelihatan di screenshot berikutnya.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -94,7 +103,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.1"
+VERSION = "v5.6.2"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -526,6 +535,67 @@ def _trac3_run(node_bin, args, timeout=120):
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
 
+def _trac3_data_dir():
+    return os.path.expanduser("~/.trac-testnet-challenge")
+
+
+def _trac3_clean_stale_lock():
+    """Hapus lock/kontrol basi dari sesi yang mati dibunuh restart container.
+    Meniru pemulihan claim() di CLI: hanya bila pid pemiliknya sudah mati."""
+    try:
+        data = _trac3_data_dir()
+        lock = os.path.join(data, "control.lock")
+        if not os.path.isfile(lock):
+            log("TRAC-VALIDATOR-3: tidak ada control.lock basi", flush=True)
+            return
+        try:
+            with open(lock) as f:
+                owner = json.load(f).get("pid")
+        except Exception:
+            owner = None
+        alive = False
+        if isinstance(owner, int) and owner >= 1:
+            try:
+                os.kill(owner, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            except Exception:
+                alive = False
+        if alive:
+            log("TRAC-VALIDATOR-3: control.lock pemilik pid %s MASIH hidup — tidak disentuh" % owner, flush=True)
+            return
+        removed = []
+        for name in ("control.lock", "control.info", "control.token"):
+            p = os.path.join(data, name)
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed.append(name)
+            except Exception:
+                pass
+        log("TRAC-VALIDATOR-3: lock basi dibersihkan (pid pemilik %s mati): %s" % (owner, ",".join(removed) or "-"), flush=True)
+    except Exception as e:
+        log("TRAC-VALIDATOR-3: bersih-bersih lock gagal: %s: %s" % (type(e).__name__, e), flush=True)
+
+
+def _trac3_log_tail():
+    """Baca ekor lab.log + msb.log supaya penyebab start gagal kelihatan di console."""
+    data = _trac3_data_dir()
+    for label, path, n in (("lab.log", os.path.join(data, "lab.log"), 25),
+                           ("msb.log", os.path.join(data, "logs", "msb.log"), 10)):
+        try:
+            with open(path, errors="replace") as f:
+                lines = f.read().splitlines()[-n:]
+            log("TRAC-VALIDATOR-3: LOG %s (tail %d):" % (label, len(lines)), flush=True)
+            for line in lines:
+                log("TRAC-VALIDATOR-3: LOG | " + line[:300], flush=True)
+        except Exception as e:
+            log("TRAC-VALIDATOR-3: LOG %s tidak bisa dibaca: %s" % (label, e), flush=True)
+
+
 def trac_validator3_setup():
     """Validator ketiga di Nodaroo (v5.6.0, disetujui user 4 Des 19:49 WIB):
     stop sesi reader -> wallet create (alamat baru, dicatat) -> start
@@ -576,8 +646,11 @@ def trac_validator3_setup():
                 raise RuntimeError("wallet create gagal rc=%d: %s" % (rc, (out + err)[-300:]))
             log("TRAC-VALIDATOR-3: WALLET " + address, flush=True)
             alert("trac-validator-3", "TRAC VALIDATOR 3: wallet baru " + address + " — Jo klaim faucet 5 TNK begitu alamat ini dibaca.")
+            _trac3_clean_stale_lock()
             rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "start", "--network", "testnet"], timeout=180)
             if rc != 0:
+                log("TRAC-VALIDATOR-3: start gagal rc=%d: %s" % (rc, (out + err)[-300:]), flush=True)
+                _trac3_log_tail()
                 raise RuntimeError("start wallet-backed gagal rc=%d: %s" % (rc, (out + err)[-300:]))
             log("TRAC-VALIDATOR-3: start wallet-backed OK — " + out[:300], flush=True)
             time.sleep(30)
