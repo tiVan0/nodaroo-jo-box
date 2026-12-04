@@ -18,6 +18,17 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   8.8.8.8:53 sebagai kontrol + DHT ping ke 3 bootstrap node HyperDHT);
   penentu apakah node Trac bisa sync dari box ini. Hasil ke state + Discord.
   Read-only; tidak mengubah watcher, wallet, atau kredensial apa pun.
+- trac_node_install (v5.5.0): one-shot — pasang Node v22.23.5 (binary resmi
+  nodejs.org, SHA256 terverifikasi lawan SHASUMS256.txt) ke folder app;
+  idempotent, jalan di thread sendiri. Hasil ke state + Discord.
+- trac_node_trial (v5.5.0): one-shot — uji node Trac sungguhan: clone repo
+  Challenge (pin commit 8fa8137 = v0.2.16, sama dengan validator Jo),
+  npm ci --ignore-scripts, start --network testnet --read-only (mode BACA
+  SAJA: tanpa wallet/keypair, tanpa faucet, tanpa join, tanpa misi, tanpa
+  belanja — node hanya sync sebagai peer), lalu poll status --json 10 menit.
+  Penentu apakah Nodaroo bisa jadi host validator ketiga. Hasil ke log +
+  state["trac_node_trial"] + Discord. Node dibiarkan jalan sebagai peer
+  bila sync.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -55,6 +66,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -63,7 +75,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.4.4"
+VERSION = "v5.5.0"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -300,6 +312,187 @@ def trac_udp_probe():
         alert("trac-udp-probe", "TRAC UDP probe: " + json.dumps(res))
     except Exception as e:
         log("TRAC-UDP-PROBE FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
+
+
+# --- Trac Node di Nodaroo (v5.5.0) ------------------------------------------
+# Pasang Node + uji node Trac sungguhan sebagai peer BACA SAJA.
+# Tanpa wallet/keypair, tanpa faucet, tanpa join, tanpa misi, tanpa belanja.
+NODE_VERSION = "v22.23.5"
+NODE_TARBALL = "node-%s-linux-x64.tar.xz" % NODE_VERSION
+NODE_URL = "https://nodejs.org/dist/%s/%s" % (NODE_VERSION, NODE_TARBALL)
+NODE_SHASUMS_URL = "https://nodejs.org/dist/%s/SHASUMS256.txt" % NODE_VERSION
+NODE_DIR = "node-%s-linux-x64" % NODE_VERSION
+TRAC_REPO = "https://github.com/Trac-Systems/trac-testnet-challenge.git"
+TRAC_COMMIT = "8fa8137"  # v0.2.16 — sama dengan validator Jo di jo-companion
+TRAC_DIR = "trac-testnet-challenge"
+NODE_READY = threading.Event()
+
+
+def _node_env_ready():
+    bin_dir = os.path.abspath(os.path.join(NODE_DIR, "bin"))
+    os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+    NODE_READY.set()
+
+
+def install_node():
+    """Pasang Node v22.23.5 (binary resmi nodejs.org) ke folder app.
+    Idempotent: bila bin/node sudah ada + --version cocok, lewati.
+    SHA256 tarball diverifikasi lawan SHASUMS256.txt resmi sebelum ekstrak.
+    Jalan di thread sendiri supaya boot tidak tertunda; set NODE_READY
+    bila node siap dipakai. Tidak menyentuh wallet/kredensial apa pun."""
+    node_bin = os.path.abspath(os.path.join(NODE_DIR, "bin", "node"))
+    try:
+        if os.path.isfile(node_bin):
+            r = subprocess.run([node_bin, "--version"], timeout=20, capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip() == NODE_VERSION:
+                log("NODE-INSTALL: sudah terpasang %s — lewati" % r.stdout.strip(), flush=True)
+                _node_env_ready()
+                return
+        log("NODE-INSTALL: mengunduh SHASUMS256.txt ...", flush=True)
+        req = urllib.request.Request(NODE_SHASUMS_URL, headers=UA)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            shasums = r.read().decode()
+        want = None
+        for line in shasums.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == NODE_TARBALL:
+                want = parts[0]
+        if not want:
+            raise RuntimeError("SHASUMS256.txt tidak memuat " + NODE_TARBALL)
+        log("NODE-INSTALL: mengunduh %s (~25 MB) ..." % NODE_TARBALL, flush=True)
+        req = urllib.request.Request(NODE_URL, headers=UA)
+        h = hashlib.sha256()
+        with urllib.request.urlopen(req, timeout=300) as r, open(NODE_TARBALL, "wb") as f:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+        got = h.hexdigest()
+        if got != want:
+            raise RuntimeError("SHA256 tidak cocok: %s != %s" % (got, want))
+        log("NODE-INSTALL: SHA256 OK, mengekstrak ...", flush=True)
+        with tarfile.open(NODE_TARBALL, "r:xz") as tf:
+            tf.extractall(".", filter="data")
+        os.remove(NODE_TARBALL)
+        r = subprocess.run([node_bin, "--version"], timeout=20, capture_output=True, text=True)
+        ver = (r.stdout or "").strip()
+        if r.returncode != 0 or ver != NODE_VERSION:
+            raise RuntimeError("node --version tidak cocok: %r" % ver)
+        _node_env_ready()
+        res = {"version": ver, "path": node_bin}
+        with _lock:
+            state["trac_node_install"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **res}
+        save_state()
+        log("NODE-INSTALL: OK " + json.dumps(res), flush=True)
+        alert("trac-node-install", "Node terpasang: " + json.dumps(res))
+    except Exception as e:
+        log("NODE-INSTALL FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
+        alert("trac-node-install", "Node gagal dipasang: %s: %s" % (type(e).__name__, e))
+
+
+def trac_node_trial():
+    """Uji node Trac sungguhan (v5.5.0, sekali saja, di thread sendiri):
+    tunggu Node siap -> clone repo Challenge (pin commit 8fa8137 = v0.2.16)
+    -> npm ci --ignore-scripts -> start --network testnet --read-only
+    (mode BACA SAJA: tanpa wallet/keypair, tanpa faucet, tanpa join,
+    tanpa misi, tanpa belanja — node hanya sync sebagai peer) -> poll
+    status --json tiap 30 detik selama 10 menit, catat peers/synced/epoch.
+    Node dibiarkan jalan sebagai peer bila sync (tidak ada aksi lanjutan
+    otomatis). Hasil ke log + state["trac_node_trial"] + Discord.
+    Gagal di tahap clone/npm/start: coba lagi di boot berikutnya, maks 3x."""
+    try:
+        with _lock:
+            trial = dict(state.get("trac_node_trial") or {})
+        if trial.get("status") in ("started", "synced", "no-peers"):
+            log("TRAC-NODE-TRIAL: sudah %s (peers=%s) — lewati" % (trial.get("status"), trial.get("peers")), flush=True)
+            return
+        attempts = int(trial.get("attempts") or 0)
+        if attempts >= 3:
+            log("TRAC-NODE-TRIAL: sudah 3x gagal — berhenti, menunggu perintah", flush=True)
+            return
+        if not NODE_READY.wait(timeout=1800):
+            log("TRAC-NODE-TRIAL: Node tidak siap dalam 30 menit — batal", flush=True)
+            return
+        node_bin = os.path.abspath(os.path.join(NODE_DIR, "bin", "node"))
+        npm_bin = os.path.abspath(os.path.join(NODE_DIR, "bin", "npm"))
+        env = dict(os.environ)
+        with _lock:
+            state["trac_node_trial"] = {"status": "installing", "attempts": attempts + 1,
+                                        "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+        save_state()
+        if not os.path.isdir(TRAC_DIR):
+            log("TRAC-NODE-TRIAL: clone repo Challenge ...", flush=True)
+            r = subprocess.run(["git", "clone", TRAC_REPO, TRAC_DIR], timeout=300, capture_output=True, text=True, env=env)
+            if r.returncode != 0:
+                raise RuntimeError("git clone gagal: " + ((r.stderr or r.stdout) or "")[-300:])
+            r = subprocess.run(["git", "-C", TRAC_DIR, "checkout", TRAC_COMMIT], timeout=120, capture_output=True, text=True, env=env)
+            if r.returncode != 0:
+                raise RuntimeError("git checkout gagal: " + ((r.stderr or r.stdout) or "")[-300:])
+            log("TRAC-NODE-TRIAL: repo di pin " + TRAC_COMMIT, flush=True)
+        log("TRAC-NODE-TRIAL: npm ci --ignore-scripts ...", flush=True)
+        r = subprocess.run([npm_bin, "ci", "--ignore-scripts"], cwd=TRAC_DIR, timeout=900, capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            raise RuntimeError("npm ci gagal: " + ((r.stderr or "")[-300:] + " | " + (r.stdout or "")[-200:]))
+        log("TRAC-NODE-TRIAL: npm ci OK", flush=True)
+        log("TRAC-NODE-TRIAL: start --network testnet --read-only ...", flush=True)
+        r = subprocess.run([node_bin, "bin/challenge.mjs", "start", "--network", "testnet", "--read-only"],
+                           cwd=TRAC_DIR, timeout=180, capture_output=True, text=True, env=env)
+        out = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " | ")[:500]
+        if r.returncode != 0:
+            raise RuntimeError("start gagal rc=%d: %s" % (r.returncode, out))
+        log("TRAC-NODE-TRIAL: start OK — " + out, flush=True)
+        best = {"status": "started", "peers": 0, "synced": False, "epoch": None, "warning": None,
+                "attempts": attempts + 1, "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+        with _lock:
+            state["trac_node_trial"] = dict(best)
+        save_state()
+        for i in range(1, 21):
+            time.sleep(30)
+            st = {}
+            try:
+                r = subprocess.run([node_bin, "bin/challenge.mjs", "status", "--json"],
+                                   cwd=TRAC_DIR, timeout=60, capture_output=True, text=True, env=env)
+                if r.returncode == 0 and r.stdout.strip():
+                    st = json.loads(r.stdout)
+            except Exception:
+                st = {}
+            peers = st.get("peers") if isinstance(st.get("peers"), int) else 0
+            synced = bool(st.get("synced"))
+            epoch = st.get("epoch")
+            warning = st.get("warning")
+            if peers > best["peers"]:
+                best["peers"] = peers
+            best["synced"] = best["synced"] or synced
+            if epoch is not None:
+                best["epoch"] = epoch
+            if warning:
+                best["warning"] = warning
+            log("TRAC-NODE-TRIAL: poll %d/20 running=%s peers=%d synced=%s epoch=%s" % (
+                i, st.get("running"), peers, synced, epoch), flush=True)
+            if synced and peers > 0:
+                best["status"] = "synced"
+                break
+        if best["status"] != "synced":
+            best["status"] = "no-peers"
+        with _lock:
+            state["trac_node_trial"] = dict(best)
+        save_state()
+        log("TRAC-NODE-TRIAL: VERDIK " + json.dumps(best), flush=True)
+        if best["status"] == "synced":
+            alert("trac-node-trial", "TRAC NODE TRIAL: SYNCED di Nodaroo! peers=%d epoch=%s — UDP/DHT jalan, Nodaroo BISA jadi host ketiga." % (best["peers"], best["epoch"]))
+        else:
+            alert("trac-node-trial", "TRAC NODE TRIAL: TIDAK SYNC setelah 10 menit (peers maks %d, warning: %s) — Nodaroo belum bisa jadi host." % (best["peers"], best.get("warning") or "-"))
+    except Exception as e:
+        log("TRAC-NODE-TRIAL FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
+        with _lock:
+            prev = dict(state.get("trac_node_trial") or {})
+            state["trac_node_trial"] = {"status": "failed", "attempts": int(prev.get("attempts") or 0),
+                                        "error": "%s: %s" % (type(e).__name__, e),
+                                        "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+        save_state()
+        alert("trac-node-trial", "TRAC NODE TRIAL gagal: %s: %s" % (type(e).__name__, e))
 
 
 def watch_delphi(cfg):
@@ -1106,6 +1299,8 @@ threading.Thread(target=serve_status, daemon=True).start()
 threading.Thread(target=self_update_loop, daemon=True).start()
 threading.Thread(target=trac_probe, daemon=True).start()
 threading.Thread(target=trac_udp_probe, daemon=True).start()
+threading.Thread(target=install_node, daemon=True).start()
+threading.Thread(target=trac_node_trial, daemon=True).start()
 threading.Thread(target=watch_delphi, args=(CONFIG["delphi"],), daemon=True).start()
 threading.Thread(target=watch_flop, args=(CONFIG["flop"],), daemon=True).start()
 threading.Thread(target=watch_racknerd, args=(CONFIG["racknerd"],), daemon=True).start()
