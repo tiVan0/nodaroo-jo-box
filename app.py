@@ -76,6 +76,16 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   hasil konversi; siklus pantau pertama langsung jalan saat boot
   (sleep 600 dipindah ke akhir loop) supaya join tidak menunggu 10
   menit lagi setelah restart.
+- v5.6.5 (perbaikan sesi tidak kembali setelah restart 4 Des 22:12 WIB):
+  boot v5.6.4 menunjukkan watch pertama whitelist=None balance=None
+  bal=0 validator=None — sesi mati karena restart container membunuh
+  session daemon, sementara thread melewati blok setup (status sudah
+  setup-done) sehingga tidak ada yang menjalankan start lagi; "TRAC-
+  NODE-TRIAL: sudah synced (peers=59)" adalah state basi 19:32 WIB
+  dari state.json, bukan sesi hidup. Perbaikan: di awal tiap siklus
+  pantau, bila status menunjukkan sesi tidak jalan, bersihkan lock
+  basi lalu start ulang wallet-backed (timeout 180); bila start gagal,
+  cetak ekor log dan coba lagi siklus berikut (thread tidak mati).
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -122,7 +132,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.4"
+VERSION = "v5.6.5"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -707,6 +717,25 @@ def trac_validator3_setup():
                 st = json.loads(out) if rc == 0 and out.strip() else {}
             except Exception:
                 st = {}
+            if not st.get("running"):
+                # Sesi mati (mis. restart container membunuh session
+                # daemon) — blok setup dilewati karena status sudah
+                # setup-done, jadi nyalakan sesi di sini (v5.6.5).
+                log("TRAC-VALIDATOR-3: sesi tidak jalan — start ulang wallet-backed ...", flush=True)
+                _trac3_clean_stale_lock()
+                rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "start", "--network", "testnet"], timeout=180)
+                if rc != 0:
+                    log("TRAC-VALIDATOR-3: start ulang gagal rc=%d: %s" % (rc, (out + err)[-300:]), flush=True)
+                    _trac3_log_tail()
+                    time.sleep(600)
+                    continue
+                log("TRAC-VALIDATOR-3: start ulang OK — " + out[:300], flush=True)
+                time.sleep(30)
+                try:
+                    rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "status", "--json"], timeout=60)
+                    st = json.loads(out) if rc == 0 and out.strip() else {}
+                except Exception:
+                    st = {}
             balance = (st.get("wallet") or {}).get("balance")
             vstate = (st.get("validator") or {}).get("state")
             if vstate == "validator":
