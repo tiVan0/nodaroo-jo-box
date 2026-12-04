@@ -29,6 +29,17 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   Penentu apakah Nodaroo bisa jadi host validator ketiga. Hasil ke log +
   state["trac_node_trial"] + Discord. Node dibiarkan jalan sebagai peer
   bila sync.
+- trac_validator3_setup (v5.6.0): validator ketiga di Nodaroo — stop sesi
+  reader -> wallet create (alamat baru) -> start wallet-backed ->
+  check-whitelist -> request-whitelist TANPA --confirm-tnk
+  (joinWhenWhitelisted:false, pola validator Jo 2 Des 2026 — TIDAK
+  auto-join) -> pantau tiap 10 menit: begitu whitelisted DAN saldo
+  >= 0.33 TNK -> validator join --confirm-tnk 0.33 (CLI menolak bila
+  bukan persis 0.33 = 0.30 stake + 0.03 fee). Faucet 5 TNK diklaim Jo
+  lewat browser begitu alamat diketahui — BUKAN dari thread ini.
+  Disetujui user 4 Des 19:49 WIB ("Ya, jadikan validator ketiga") —
+  pengecualian eksplisit atas prinsip satu wallet: satu wallet per
+  host validator. Hasil ke log + state["trac_validator3"] + Discord.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -75,7 +86,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.5.0"
+VERSION = "v5.6.0"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -493,6 +504,129 @@ def trac_node_trial():
                                         "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
         save_state()
         alert("trac-node-trial", "TRAC NODE TRIAL gagal: %s: %s" % (type(e).__name__, e))
+
+
+def _trac3_run(node_bin, args, timeout=120):
+    """Jalankan CLI Challenge di Nodaroo; kembalikan (rc, stdout, stderr)."""
+    env = dict(os.environ)
+    r = subprocess.run([node_bin] + args, cwd=TRAC_DIR, timeout=timeout,
+                       capture_output=True, text=True, env=env)
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+
+def trac_validator3_setup():
+    """Validator ketiga di Nodaroo (v5.6.0, disetujui user 4 Des 19:49 WIB):
+    stop sesi reader -> wallet create (alamat baru, dicatat) -> start
+    wallet-backed -> check-whitelist -> request-whitelist TANPA
+    --confirm-tnk (joinWhenWhitelisted:false, pola yang sama seperti
+    validator Jo 2 Des 2026 — TIDAK auto-join) -> lalu pantau tiap 10 mnt:
+    begitu whitelisted DAN saldo >= 0.33 TNK DAN belum validator ->
+    validator join --confirm-tnk 0.33 (CLI menolak bila kuota bukan
+    persis 0.33 = 0.30 stake + 0.03 fee). Faucet (5 TNK) diklaim Jo
+    lewat browser begitu alamat diketahui — BUKAN dari thread ini.
+    Hasil ke log + state["trac_validator3"] + Discord."""
+    try:
+        with _lock:
+            v3 = dict(state.get("trac_validator3") or {})
+        if v3.get("status") == "joined":
+            log("TRAC-VALIDATOR-3: sudah validator — lewati", flush=True)
+            return
+        attempts = int(v3.get("attempts") or 0)
+        if attempts >= 3 and v3.get("status") == "failed":
+            log("TRAC-VALIDATOR-3: sudah 3x gagal — berhenti, menunggu perintah", flush=True)
+            return
+        if not NODE_READY.wait(timeout=1800):
+            log("TRAC-VALIDATOR-3: Node tidak siap dalam 30 menit — batal", flush=True)
+            return
+        node_bin = os.path.abspath(os.path.join(NODE_DIR, "bin", "node"))
+        if not os.path.isdir(TRAC_DIR):
+            log("TRAC-VALIDATOR-3: repo Challenge belum ada — trial belum jalan, batal", flush=True)
+            return
+        if v3.get("status") not in ("setup-done", "watching"):
+            with _lock:
+                state["trac_validator3"] = {"status": "setup", "attempts": attempts + 1,
+                                            "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+            save_state()
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "stop", "--network", "testnet"], timeout=120)
+            log("TRAC-VALIDATOR-3: stop reader rc=%d %s" % (rc, (out or err)[:200]), flush=True)
+            time.sleep(5)
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "wallet", "create"], timeout=120)
+            address = None
+            try:
+                address = json.loads(out).get("address")
+            except Exception:
+                m = re.search(r"testtrac1[a-z0-9]+", out + err)
+                address = m.group(0) if m else None
+            if not address:
+                raise RuntimeError("wallet create gagal rc=%d: %s" % (rc, (out + err)[-300:]))
+            log("TRAC-VALIDATOR-3: WALLET " + address, flush=True)
+            alert("trac-validator-3", "TRAC VALIDATOR 3: wallet baru " + address + " — Jo klaim faucet 5 TNK begitu alamat ini dibaca.")
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "start", "--network", "testnet"], timeout=180)
+            if rc != 0:
+                raise RuntimeError("start wallet-backed gagal rc=%d: %s" % (rc, (out + err)[-300:]))
+            log("TRAC-VALIDATOR-3: start wallet-backed OK — " + out[:300], flush=True)
+            time.sleep(30)
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "validator", "check-whitelist"], timeout=120)
+            log("TRAC-VALIDATOR-3: check-whitelist rc=%d %s" % (rc, (out or err)[:300]), flush=True)
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "validator", "request-whitelist"], timeout=120)
+            wl = {}
+            try:
+                wl = json.loads(out)
+            except Exception:
+                wl = {"raw": (out + err)[:500]}
+            log("TRAC-VALIDATOR-3: WHITELIST " + json.dumps(wl)[:500], flush=True)
+            with _lock:
+                state["trac_validator3"] = {"status": "setup-done", "attempts": attempts + 1,
+                                            "address": address, "whitelist": wl,
+                                            "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+            save_state()
+            alert("trac-validator-3", "TRAC VALIDATOR 3: setup selesai — wallet " + address + ", whitelist: " + json.dumps(wl)[:300])
+        while True:
+            time.sleep(600)
+            try:
+                rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "status", "--json"], timeout=60)
+                st = json.loads(out) if rc == 0 and out.strip() else {}
+            except Exception:
+                st = {}
+            balance = (st.get("wallet") or {}).get("balance")
+            vstate = (st.get("validator") or {}).get("state")
+            if vstate == "validator":
+                with _lock:
+                    state["trac_validator3"] = {**state.get("trac_validator3", {}), "status": "joined",
+                                                "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+                save_state()
+                log("TRAC-VALIDATOR-3: sudah validator — selesai", flush=True)
+                return
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "validator", "check-whitelist"], timeout=120)
+            wl_state = None
+            try:
+                wl_state = json.loads(out).get("state")
+            except Exception:
+                pass
+            bal = balance if isinstance(balance, (int, float)) else 0
+            log("TRAC-VALIDATOR-3: watch whitelist=%s balance=%s validator=%s" % (wl_state, balance, vstate), flush=True)
+            if wl_state == "whitelisted" and bal >= 0.33:
+                rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "validator", "join", "--confirm-tnk", "0.33"], timeout=180)
+                log("TRAC-VALIDATOR-3: JOIN rc=%d %s" % (rc, (out + err)[:500]), flush=True)
+                if rc == 0:
+                    with _lock:
+                        state["trac_validator3"] = {**state.get("trac_validator3", {}), "status": "joined",
+                                                    "join": (out + err)[:500],
+                                                    "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+                    save_state()
+                    alert("trac-validator-3", "TRAC VALIDATOR 3: JOINED! " + (out + err)[:300])
+                    return
+                log("TRAC-VALIDATOR-3: join gagal, coba lagi 10 menit lagi", flush=True)
+    except Exception as e:
+        log("TRAC-VALIDATOR-3 FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
+        with _lock:
+            prev = dict(state.get("trac_validator3") or {})
+            state["trac_validator3"] = {"status": "failed", "attempts": int(prev.get("attempts") or 0),
+                                        "address": prev.get("address"),
+                                        "error": "%s: %s" % (type(e).__name__, e),
+                                        "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+        save_state()
+        alert("trac-validator-3", "TRAC VALIDATOR 3 gagal: %s: %s" % (type(e).__name__, e))
 
 
 def watch_delphi(cfg):
@@ -1301,6 +1435,7 @@ threading.Thread(target=trac_probe, daemon=True).start()
 threading.Thread(target=trac_udp_probe, daemon=True).start()
 threading.Thread(target=install_node, daemon=True).start()
 threading.Thread(target=trac_node_trial, daemon=True).start()
+threading.Thread(target=trac_validator3_setup, daemon=True).start()
 threading.Thread(target=watch_delphi, args=(CONFIG["delphi"],), daemon=True).start()
 threading.Thread(target=watch_flop, args=(CONFIG["flop"],), daemon=True).start()
 threading.Thread(target=watch_racknerd, args=(CONFIG["racknerd"],), daemon=True).start()
