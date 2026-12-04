@@ -40,6 +40,14 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   Disetujui user 4 Des 19:49 WIB ("Ya, jadikan validator ketiga") —
   pengecualian eksplisit atas prinsip satu wallet: satu wallet per
   host validator. Hasil ke log + state["trac_validator3"] + Discord.
+- v5.6.1 (perbaikan balapan 4 Des 19:58 WIB): wallet create gagal
+  ERR_MODULE_NOT_FOUND (@modelcontextprotocol/sdk) karena validator3 jalan
+  BERSAMAAN dengan npm ci trial yang masih memasang dependensi — dan trial
+  jalan ulang tiap boot karena kunci trac_* tidak ikut dimuat ulang dari
+  state.json. Perbaikan: (1) kunci trac_* masuk daftar restore state;
+  (2) trial menandai TRAC_DEPS_READY begitu npm ci sukses (atau langsung
+  bila dilewati karena sudah sync); (3) validator3 menunggu event itu
+  sebelum wallet create.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -86,7 +94,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.0"
+VERSION = "v5.6.1"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -130,7 +138,8 @@ state = {
 try:
     with open(STATE_FILE) as f:
         old = json.load(f)
-    for k in ("flop", "racknerd", "alerts", "flop_agent", "bounty_radar", "testnet_radar", "radar_errors"):
+    for k in ("flop", "racknerd", "alerts", "flop_agent", "bounty_radar", "testnet_radar", "radar_errors",
+              "trac_probe", "trac_udp_probe", "trac_node_install", "trac_node_trial", "trac_validator3"):
         if k in old:
             state[k] = old[k]
 except Exception:
@@ -337,6 +346,7 @@ TRAC_REPO = "https://github.com/Trac-Systems/trac-testnet-challenge.git"
 TRAC_COMMIT = "8fa8137"  # v0.2.16 — sama dengan validator Jo di jo-companion
 TRAC_DIR = "trac-testnet-challenge"
 NODE_READY = threading.Event()
+TRAC_DEPS_READY = threading.Event()  # diset trial begitu npm ci sukses (node_modules lengkap)
 
 
 def _node_env_ready():
@@ -418,6 +428,7 @@ def trac_node_trial():
             trial = dict(state.get("trac_node_trial") or {})
         if trial.get("status") in ("started", "synced", "no-peers"):
             log("TRAC-NODE-TRIAL: sudah %s (peers=%s) — lewati" % (trial.get("status"), trial.get("peers")), flush=True)
+            TRAC_DEPS_READY.set()  # dependensi sudah lengkap dari boot sebelumnya
             return
         attempts = int(trial.get("attempts") or 0)
         if attempts >= 3:
@@ -447,6 +458,7 @@ def trac_node_trial():
         if r.returncode != 0:
             raise RuntimeError("npm ci gagal: " + ((r.stderr or "")[-300:] + " | " + (r.stdout or "")[-200:]))
         log("TRAC-NODE-TRIAL: npm ci OK", flush=True)
+        TRAC_DEPS_READY.set()  # node_modules lengkap — validator3 boleh jalan
         log("TRAC-NODE-TRIAL: start --network testnet --read-only ...", flush=True)
         r = subprocess.run([node_bin, "bin/challenge.mjs", "start", "--network", "testnet", "--read-only"],
                            cwd=TRAC_DIR, timeout=180, capture_output=True, text=True, env=env)
@@ -537,6 +549,9 @@ def trac_validator3_setup():
             return
         if not NODE_READY.wait(timeout=1800):
             log("TRAC-VALIDATOR-3: Node tidak siap dalam 30 menit — batal", flush=True)
+            return
+        if not TRAC_DEPS_READY.wait(timeout=1800):
+            log("TRAC-VALIDATOR-3: node_modules belum siap dalam 30 menit — batal", flush=True)
             return
         node_bin = os.path.abspath(os.path.join(NODE_DIR, "bin", "node"))
         if not os.path.isdir(TRAC_DIR):
