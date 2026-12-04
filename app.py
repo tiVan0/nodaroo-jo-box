@@ -57,6 +57,14 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   control.lock/info/token HANYA bila pid pemiliknya mati (meniru claim());
   bila start tetap gagal, cetak ekor lab.log + msb.log ke console supaya
   penyebab aslinya kelihatan di screenshot berikutnya.
+- v5.6.3 (perbaikan setup berhenti 4 Des 20:30 WIB): thread berhenti
+  "sudah 3x gagal" — percobaan ke-3 (di restart yang tidak terfoto)
+  gagal di wallet create karena wallet 20:02 SUDAH ADA; CLI menolak
+  menimpa (EEXIST "already exists", link() gagal bila keypair.json ada),
+  jadi wallet 20:02 AMAN dan klaim faucet tetap ke alamat yang benar.
+  Perbaikan: sebelum create, jalankan wallet show (bekerja offline) —
+  bila alamat ada, pakai dan lewati create; batas percobaan 3 -> 5;
+  state setup-start kini mempertahankan alamat (merge, bukan timpa).
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -103,7 +111,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.2"
+VERSION = "v5.6.3"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -614,8 +622,8 @@ def trac_validator3_setup():
             log("TRAC-VALIDATOR-3: sudah validator — lewati", flush=True)
             return
         attempts = int(v3.get("attempts") or 0)
-        if attempts >= 3 and v3.get("status") == "failed":
-            log("TRAC-VALIDATOR-3: sudah 3x gagal — berhenti, menunggu perintah", flush=True)
+        if attempts >= 5 and v3.get("status") == "failed":
+            log("TRAC-VALIDATOR-3: sudah 5x gagal — berhenti, menunggu perintah", flush=True)
             return
         if not NODE_READY.wait(timeout=1800):
             log("TRAC-VALIDATOR-3: Node tidak siap dalam 30 menit — batal", flush=True)
@@ -629,23 +637,36 @@ def trac_validator3_setup():
             return
         if v3.get("status") not in ("setup-done", "watching"):
             with _lock:
-                state["trac_validator3"] = {"status": "setup", "attempts": attempts + 1,
+                prev = dict(state.get("trac_validator3") or {})
+                state["trac_validator3"] = {**prev, "status": "setup", "attempts": attempts + 1,
                                             "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
             save_state()
             rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "stop", "--network", "testnet"], timeout=120)
             log("TRAC-VALIDATOR-3: stop reader rc=%d %s" % (rc, (out or err)[:200]), flush=True)
             time.sleep(5)
-            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "wallet", "create"], timeout=120)
+            # Wallet sudah ada (create sebelumnya berhasil) -> pakai, jangan
+            # buat baru: CLI menolak menimpa (EEXIST "already exists").
+            rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "wallet", "show"], timeout=60)
             address = None
-            try:
-                address = json.loads(out).get("address")
-            except Exception:
-                m = re.search(r"testtrac1[a-z0-9]+", out + err)
-                address = m.group(0) if m else None
-            if not address:
-                raise RuntimeError("wallet create gagal rc=%d: %s" % (rc, (out + err)[-300:]))
-            log("TRAC-VALIDATOR-3: WALLET " + address, flush=True)
-            alert("trac-validator-3", "TRAC VALIDATOR 3: wallet baru " + address + " — Jo klaim faucet 5 TNK begitu alamat ini dibaca.")
+            if rc == 0:
+                try:
+                    address = json.loads(out).get("address")
+                except Exception:
+                    m = re.search(r"testtrac1[a-z0-9]+", out + err)
+                    address = m.group(0) if m else None
+            if address:
+                log("TRAC-VALIDATOR-3: WALLET sudah ada " + address + " — pakai yang ini", flush=True)
+            else:
+                rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "wallet", "create"], timeout=120)
+                try:
+                    address = json.loads(out).get("address")
+                except Exception:
+                    m = re.search(r"testtrac1[a-z0-9]+", out + err)
+                    address = m.group(0) if m else None
+                if not address:
+                    raise RuntimeError("wallet create gagal rc=%d: %s" % (rc, (out + err)[-300:]))
+                log("TRAC-VALIDATOR-3: WALLET " + address, flush=True)
+                alert("trac-validator-3", "TRAC VALIDATOR 3: wallet baru " + address + " — Jo klaim faucet 5 TNK begitu alamat ini dibaca.")
             _trac3_clean_stale_lock()
             rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "start", "--network", "testnet"], timeout=180)
             if rc != 0:
