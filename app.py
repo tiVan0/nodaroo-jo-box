@@ -65,6 +65,17 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   Perbaikan: sebelum create, jalankan wallet show (bekerja offline) —
   bila alamat ada, pakai dan lewati create; batas percobaan 3 -> 5;
   state setup-start kini mempertahankan alamat (merge, bukan timpa).
+- v5.6.4 (perbaikan join tidak pernah jalan 4 Des 22:03 WIB): pantauan
+  21:53 + 22:03 menunjukkan whitelist=whitelisted balance=5 tapi join
+  TIDAK PERNAH dieksekusi (tidak ada baris JOIN, saldo tetap 5).
+  Penyebab: status --json CLI mengembalikan balance sebagai STRING
+  (tnk = bigIntToDecimalString di src/rails.mjs) — sedangkan gerbang
+  join memakai isinstance(balance, (int, float)) sehingga bal jadi 0
+  dan syarat bal >= 0.33 selalu gagal, diam-diam. Perbaikan: ubah
+  balance ke float (gagal -> 0); log pantauan kini menampilkan bal
+  hasil konversi; siklus pantau pertama langsung jalan saat boot
+  (sleep 600 dipindah ke akhir loop) supaya join tidak menunggu 10
+  menit lagi setelah restart.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -111,7 +122,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.3"
+VERSION = "v5.6.4"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -691,7 +702,6 @@ def trac_validator3_setup():
             save_state()
             alert("trac-validator-3", "TRAC VALIDATOR 3: setup selesai — wallet " + address + ", whitelist: " + json.dumps(wl)[:300])
         while True:
-            time.sleep(600)
             try:
                 rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "status", "--json"], timeout=60)
                 st = json.loads(out) if rc == 0 and out.strip() else {}
@@ -712,8 +722,14 @@ def trac_validator3_setup():
                 wl_state = json.loads(out).get("state")
             except Exception:
                 pass
-            bal = balance if isinstance(balance, (int, float)) else 0
-            log("TRAC-VALIDATOR-3: watch whitelist=%s balance=%s validator=%s" % (wl_state, balance, vstate), flush=True)
+            # Balance CLI adalah STRING ("5"), bukan angka (tnk =
+            # bigIntToDecimalString) — ubah ke float dulu, kalau tidak
+            # gerbang join diam-diam gagal selamanya (v5.6.4).
+            try:
+                bal = float(balance)
+            except (TypeError, ValueError):
+                bal = 0
+            log("TRAC-VALIDATOR-3: watch whitelist=%s balance=%s bal=%s validator=%s" % (wl_state, balance, bal, vstate), flush=True)
             if wl_state == "whitelisted" and bal >= 0.33:
                 rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "validator", "join", "--confirm-tnk", "0.33"], timeout=180)
                 log("TRAC-VALIDATOR-3: JOIN rc=%d %s" % (rc, (out + err)[:500]), flush=True)
@@ -726,6 +742,7 @@ def trac_validator3_setup():
                     alert("trac-validator-3", "TRAC VALIDATOR 3: JOINED! " + (out + err)[:300])
                     return
                 log("TRAC-VALIDATOR-3: join gagal, coba lagi 10 menit lagi", flush=True)
+            time.sleep(600)
     except Exception as e:
         log("TRAC-VALIDATOR-3 FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
         with _lock:
