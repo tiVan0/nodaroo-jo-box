@@ -92,6 +92,12 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   trac-udp-probe, trac-node-install, trac-node-trial, trac-validator-3);
   delphi/flop/flop_agent/racknerd/bounty_radar/testnet_radar tetap jalan
   + tercatat di log dan state["alerts"], tapi tidak ke Discord.
+- v5.6.7 (notif bahasa manusia 5 Des 19:35 WIB): perintah Tigor — notif
+  Discord harus bisa dipahami tanpa baca JSON. alert() trac-probe dan
+  trac-udp-probe kini dirangkum ke kalimat biasa (_human_probe /
+  _human_udp_probe); JSON mentah tetap di log + state. Node-install
+  tidak lagi menampilkan path panjang, cukup versi. Pesan boot
+  disederhanakan ke bahasa Indonesia.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -140,7 +146,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.6"
+VERSION = "v5.6.7"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -243,6 +249,58 @@ def alert(source, msg):
             log(f"WEBHOOK FAIL: {type(e).__name__}: {e}", flush=True)
 
 
+def _human_probe(res):
+    """Rangkum hasil trac_probe() ke bahasa manusia untuk Discord (v5.6.7).
+    JSON mentah tetap di log + state["trac_probe"] — yang berubah hanya
+    pesan Discord-nya, supaya Tigor langsung paham tanpa baca JSON."""
+    def ada(k):
+        v = res.get(k)
+        return v not in (None, "MISSING", "?", "") and not (isinstance(v, str) and v.startswith("ERR"))
+    alat = []
+    if ada("node_version"):
+        alat.append("Node %s ✓" % res["node_version"])
+    elif ada("node"):
+        alat.append("Node terpasang (versi tak terbaca)")
+    else:
+        alat.append("Node HILANG ✗")
+    if ada("npm_version"):
+        alat.append("npm %s ✓" % res["npm_version"])
+    if ada("git"):
+        alat.append("git ✓")
+    if ada("python"):
+        alat.append("Python %s" % res["python"])
+    disk = res.get("disk_free_gb")
+    disk_s = ("Disk kosong %s GB" % disk) if isinstance(disk, (int, float)) else "Disk: tak terbaca"
+    mem_t, mem_a = res.get("mem_total_mb"), res.get("mem_avail_mb")
+    if isinstance(mem_t, int) and isinstance(mem_a, int):
+        mem_s = "RAM %d GB (bebas %d GB)" % (mem_t // 1024, mem_a // 1024)
+    else:
+        mem_s = "RAM: tak terbaca"
+    cpu = res.get("cpu_count")
+    cpu_s = ("CPU %d" % cpu) if isinstance(cpu, int) else "CPU: tak terbaca"
+    net = []
+    for label, nama in (("github", "GitHub"), ("npm_registry", "npm"), ("faucet", "faucet Trac"), ("openmayhem", "relay OpenMayhem")):
+        net.append("%s %s" % (nama, "OK" if res.get("egress_" + label) == 200 else "GAGAL"))
+    msg = "TRAC probe (cek awal box): " + ", ".join(alat) + ". " + disk_s + ", " + mem_s + ", " + cpu_s + ". Internet: " + ", ".join(net) + "."
+    if res.get("egress_openmayhem") != 200:
+        msg += " Relay OpenMayhem gagal — tidak mengganggu validator (relay hanya untuk kirim temuan)."
+    return msg
+
+
+def _human_udp_probe(res):
+    """Rangkum hasil trac_udp_probe() ke bahasa manusia (v5.6.7)."""
+    dht = [res.get("dht_node%d.hyperdht.org" % i, "?") for i in (1, 2, 3)]
+    balas = sum(1 for d in dht if isinstance(d, str) and d.startswith("REPLY"))
+    dns = res.get("dns_8.8.8.8", "?")
+    dns_ok = isinstance(dns, str) and dns.startswith("REPLY")
+    msg = "TRAC UDP probe (cek jaringan): %d dari 3 node DHT membalas ping" % balas
+    if balas == 0:
+        msg += " — ketiganya tidak membalas dalam 5 detik"
+    msg += "; DNS 8.8.8.8 %s." % ("OK" if dns_ok else "GAGAL")
+    msg += " Ini hasil probe saja — status validator dipantau terpisah."
+    return msg
+
+
 def fetch(url, timeout=20):
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -303,7 +361,7 @@ def trac_probe():
             state["trac_probe"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **res}
         save_state()
         log("TRAC-PROBE: " + json.dumps(res), flush=True)
-        alert("trac-probe", "TRAC probe: " + json.dumps(res))
+        alert("trac-probe", _human_probe(res))
     except Exception as e:
         log("TRAC-PROBE FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
 
@@ -383,7 +441,7 @@ def trac_udp_probe():
             state["trac_udp_probe"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **res}
         save_state()
         log("TRAC-UDP-PROBE: " + json.dumps(res), flush=True)
-        alert("trac-udp-probe", "TRAC UDP probe: " + json.dumps(res))
+        alert("trac-udp-probe", _human_udp_probe(res))
     except Exception as e:
         log("TRAC-UDP-PROBE FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
 
@@ -461,7 +519,7 @@ def install_node():
             state["trac_node_install"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **res}
         save_state()
         log("NODE-INSTALL: OK " + json.dumps(res), flush=True)
-        alert("trac-node-install", "Node terpasang: " + json.dumps(res))
+        alert("trac-node-install", "Node terpasang: %s ✓" % ver)
     except Exception as e:
         log("NODE-INSTALL FAIL: " + type(e).__name__ + ": " + str(e), flush=True)
         alert("trac-node-install", "Node gagal dipasang: %s: %s" % (type(e).__name__, e))
@@ -1553,7 +1611,7 @@ def load_private_config():
         try:
             req = urllib.request.Request(
                 hook,
-                data=json.dumps({"content": f"Jo-box {VERSION} online — watchers + radar aktif (FLOP + RackNerd + Delphi + bounty_radar + testnet_radar)"}).encode(),
+                data=json.dumps({"content": f"Jo-box {VERSION} nyala — pantau Trac, FLOP, RackNerd, Delphi, dan radar aktif."}).encode(),
                 headers={**UA, "Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 print(f"CONFIG: webhook boot test OK {resp.status}", flush=True)
