@@ -86,6 +86,12 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   pantau, bila status menunjukkan sesi tidak jalan, bersihkan lock
   basi lalu start ulang wallet-backed (timeout 180); bila start gagal,
   cetak ekor log dan coba lagi siklus berikut (thread tidak mati).
+- v5.6.6 (filter alert Discord 5 Des 18:52 WIB): perintah Tigor — hanya
+  notif pantau box Nodaroo yang ke Discord, yang lain tidak perlu.
+  alert() kini meneruskan ke Discord HANYA source trac-* (trac-probe,
+  trac-udp-probe, trac-node-install, trac-node-trial, trac-validator-3);
+  delphi/flop/flop_agent/racknerd/bounty_radar/testnet_radar tetap jalan
+  + tercatat di log dan state["alerts"], tapi tidak ke Discord.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -107,7 +113,9 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   (FAUCET_URL, INFERENCE_URL, sign_request) — no keys are ever read.
 Alert sinks: Discord webhook (DISCORD_WEBHOOK env, or config.json in the
 private repo tiVan0/jo-box-secrets, cloned at boot with USERNAME +
-ACCESS_TOKEN — the token is never logged or kept on disk),
+ACCESS_TOKEN — the token is never logged or kept on disk). Sejak v5.6.6
+Discord hanya menerima alert trac-* (pantau box Nodaroo) — perintah
+Tigor 5 Des 18:52 WIB; watcher lain tetap tercatat di log/state.
 HTTP /status on the allocation port (Jo polls it), console + state.json.
 Self-update: hourly `git pull`; if app.py changed and compiles, reload.
 The panel console is NOT a shell (input goes to stdin).
@@ -132,7 +140,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.5"
+VERSION = "v5.6.6"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -213,6 +221,14 @@ def alert(source, msg):
         state["alerts"].append({"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), "source": source, "msg": msg})
         state["alerts"] = state["alerts"][-50:]
     save_state()
+    # Hanya alert pantau box Nodaroo (Trac) yang diteruskan ke Discord —
+    # perintah Tigor 5 Des 18:52 WIB ("hanya mau notif pantau box nodaroo
+    # saja, yang lain tidak perlu"). Watcher lain (delphi/flop/flop_agent/
+    # racknerd/bounty_radar/testnet_radar) tetap jalan + tercatat di log
+    # dan state["alerts"], tapi tidak ke Discord.
+    if not source.startswith("trac"):
+        log(f"ALERT [{source}] ditahan — bukan pantau box (tidak ke Discord)", flush=True)
+        return
     hook = os.environ.get("DISCORD_WEBHOOK")
     if hook:
         try:
