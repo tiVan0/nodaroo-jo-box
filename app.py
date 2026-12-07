@@ -98,6 +98,20 @@ flop_agent, bounty_radar, testnet_radar (24/7).
   _human_udp_probe); JSON mentah tetap di log + state. Node-install
   tidak lagi menampilkan path panjang, cukup versi. Pesan boot
   disederhanakan ke bahasa Indonesia.
+- v5.6.8 (perbaikan validator tidak kembali setelah reboot 7 Des 2026):
+  validator 3 mati ~43 jam (fee-share beku, saldo stuck 18,765 TNK)
+  setelah reboot box 5 Des 18:34 WIB membunuh session daemon — padahal
+  heartbeat watchdog jalan terus dan ps di box kosong (tidak ada proses
+  trac/challenge). Penyebab: thread trac_validator3_setup() langsung
+  return bila state == "joined" ("sudah validator — lewati") tanpa
+  memeriksa sesi masih jalan; self-heal v5.6.5 hanya ada di loop pantau
+  yang berakhir (return) begitu vstate == "validator". Perbaikan:
+  penantian Node/deps + node_bin + cek repo dipindah ke sebelum
+  early-return; "joined" kini diverifikasi sekali lewat status --json —
+  bila running DAN validator.state == "validator", return seperti dulu;
+  bila tidak (atau status tidak terbaca — fail-safe), state diubah ke
+  "setup-done" lalu jatuh ke loop pantau yang sudah ada, self-heal di
+  sana membersihkan lock basi + start ulang wallet-backed.
 
 - FLOP: GET https://flop.finance/testnet/ every 2 min (1 min in the
   launch window 24 Nov 12:00-18:00 WIB); alert once when a marker
@@ -146,7 +160,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "https://github.com/tiVan0/nodaroo-jo-box"
 ALLOC_PORT = 25753  # se2.nodaroo.fun:25753
-VERSION = "v5.6.7"
+VERSION = "v5.6.8"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 CONFIG = {
@@ -713,13 +727,9 @@ def trac_validator3_setup():
     try:
         with _lock:
             v3 = dict(state.get("trac_validator3") or {})
-        if v3.get("status") == "joined":
-            log("TRAC-VALIDATOR-3: sudah validator — lewati", flush=True)
-            return
-        attempts = int(v3.get("attempts") or 0)
-        if attempts >= 5 and v3.get("status") == "failed":
-            log("TRAC-VALIDATOR-3: sudah 5x gagal — berhenti, menunggu perintah", flush=True)
-            return
+        # v5.6.8: penantian + node_bin + cek repo dipindah ke ATAS,
+        # sebelum early-return "joined" — verifikasi sesi di bawah
+        # butuh ketiganya.
         if not NODE_READY.wait(timeout=1800):
             log("TRAC-VALIDATOR-3: Node tidak siap dalam 30 menit — batal", flush=True)
             return
@@ -730,6 +740,35 @@ def trac_validator3_setup():
         if not os.path.isdir(TRAC_DIR):
             log("TRAC-VALIDATOR-3: repo Challenge belum ada — trial belum jalan, batal", flush=True)
             return
+        if v3.get("status") == "joined":
+            # v5.6.8: "joined" di state.json BUKAN bukti sesi hidup.
+            # Reboot 5 Des 18:34 WIB membunuh session daemon, thread
+            # saat boot melihat "joined" lalu return, validator mati
+            # ~43 jam (fee-share beku) sementara heartbeat jalan terus.
+            # Verifikasi sesi sekali lewat status --json sebelum
+            # percaya state.
+            _alive = False
+            try:
+                rc, out, err = _trac3_run(node_bin, ["bin/challenge.mjs", "status", "--json"], timeout=60)
+                st = json.loads(out) if rc == 0 and out.strip() else {}
+                _alive = bool(st.get("running")) and (st.get("validator") or {}).get("state") == "validator"
+            except Exception:
+                _alive = False
+            if _alive:
+                log("TRAC-VALIDATOR-3: sudah validator — lewati", flush=True)
+                return
+            # Sesi tidak jalan (atau status tidak terbaca — fail-safe):
+            # jangan percaya "joined"; masuk loop pantau, self-heal
+            # v5.6.5 di sana akan membersihkan lock basi + start ulang
+            # wallet-backed.
+            log("TRAC-VALIDATOR-3: state joined tapi sesi tidak jalan — masuk loop pantau + self-heal", flush=True)
+            with _lock:
+                prev = dict(state.get("trac_validator3") or {})
+                state["trac_validator3"] = {**prev, "status": "setup-done",
+                                            "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
+            save_state()
+            v3 = dict(state.get("trac_validator3") or {})
+        attempts = int(v3.get("attempts") or 0)
         if v3.get("status") not in ("setup-done", "watching"):
             with _lock:
                 prev = dict(state.get("trac_validator3") or {})
